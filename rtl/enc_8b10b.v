@@ -6,7 +6,8 @@ module enc_8b10b (
     /* verilator lint_on UNUSEDSIGNAL */
     input  wire [7:0]  data_in,
     output reg  [9:0]  data_out,
-    output reg         rd_out
+    output reg         rd_out,
+    output wire        stall_out
 );
 
 reg rd;
@@ -107,43 +108,48 @@ function automatic [3:0] encode_3b4b;
     endcase
 endfunction
 
-// Correct running disparity update:
-// positive codeword (more 1s) -> rd=1
-// negative codeword (more 0s) -> rd=0
-// neutral (equal)             -> rd unchanged
 function automatic reg rd_update6;
     input [5:0] w;
     input       rd_in;
-    reg [2:0] o;
+    reg [2:0]   o;
     begin
-        /* verilator lint_off WIDTHEXPAND */
-        o = (w[0]+w[1]) + (w[2]+w[3]) + (w[4]+w[5]);
-        /* verilator lint_on WIDTHEXPAND */
-        if      (o > 3) rd_update6 = 1'b1;  // positive -> rd=1
-        else if (o < 3) rd_update6 = 1'b0;  // negative -> rd=0
-        else            rd_update6 = rd_in;  // neutral  -> unchanged
+        o = {2'b00, w[0]} + {2'b00, w[1]} + {2'b00, w[2]}
+          + {2'b00, w[3]} + {2'b00, w[4]} + {2'b00, w[5]};
+        if      (o > 3) rd_update6 = 1'b1;
+        else if (o < 3) rd_update6 = 1'b0;
+        else            rd_update6 = rd_in;
     end
 endfunction
 
 function automatic reg rd_update4;
     input [3:0] w;
     input       rd_in;
-    reg [2:0] o;
+    reg [2:0]   o;
     begin
-        /* verilator lint_off WIDTHEXPAND */
-        o = (w[0]+w[1]) + (w[2]+w[3]);
-        /* verilator lint_on WIDTHEXPAND */
+        o = {2'b00, w[0]} + {2'b00, w[1]}
+          + {2'b00, w[2]} + {2'b00, w[3]};
         if      (o > 2) rd_update4 = 1'b1;
         else if (o < 2) rd_update4 = 1'b0;
         else            rd_update4 = rd_in;
     end
 endfunction
 
-// Combinational wires
-wire [5:0] sub6     = encode_5b6b(data_in[4:0], rd);
-wire       rd_mid   = rd_update6(sub6, rd);          // rd after 6b sub-block
-wire [3:0] sub4     = encode_3b4b(data_in[7:5], rd_mid);
-wire       rd_next  = rd_update4(sub4, rd_mid);       // rd after full 10b word
+// Detect ambiguous D.3/D.5/D.6 at rd=1
+// These neutral EDCBA codes collide with D.28/D.26/D.25 at receiver
+// Fix: insert D.0 filler this cycle to flip rd to 0, then send real char
+wire ambig = (rd == 1'b1) &&
+             ((data_in[4:0] == 5'b00011) ||
+              (data_in[4:0] == 5'b00101) ||
+              (data_in[4:0] == 5'b00110));
+
+assign stall_out = ambig;
+
+// Mux: send filler D.0 when ambig, else real data
+wire [7:0]  mux_in  = ambig ? 8'h20 : data_in;
+wire [5:0]  sub6    = encode_5b6b(mux_in[4:0], rd);
+wire        rd_mid  = rd_update6(sub6, rd);
+wire [3:0]  sub4    = encode_3b4b(mux_in[7:5], rd_mid);
+wire        rd_next = rd_update4(sub4, rd_mid);
 
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -156,5 +162,4 @@ always @(posedge clk or negedge rst_n) begin
         rd_out   <= rd;
     end
 end
-
 endmodule
